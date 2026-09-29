@@ -20,11 +20,13 @@ import (
 	"crypto/sha256"
 	"errors"
 	"math/big"
+	"runtime"
 
 	curve "github.com/consensys/gnark-crypto/ecc/bn254"
 	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
 	"github.com/consensys/gnark/constraint"
 	cs "github.com/consensys/gnark/constraint/bn254"
+	"github.com/consensys/gnark/internal/utils"
 )
 
 type Phase2Evaluations struct {
@@ -117,26 +119,52 @@ func InitPhase2(r1cs *cs.R1CS, srs1 *Phase1) (Phase2, Phase2Evaluations) {
 
 	// TODO @gbotrel use constraint iterator when available.
 
-	i := 0
-	it := r1cs.GetR1CIterator()
-	for c := it.Next(); c != nil; c = it.Next() {
-		// A
-		for _, t := range c.L {
-			accumulateG1(&evals.G1.A[t.WireID()], t, &coeffTau1[i])
-			accumulateG1(&bA[t.WireID()], t, &coeffBetaTau1[i])
-		}
-		// B
-		for _, t := range c.R {
-			accumulateG1(&evals.G1.B[t.WireID()], t, &coeffTau1[i])
-			accumulateG2(&evals.G2.B[t.WireID()], t, &coeffTau2[i])
-			accumulateG1(&aB[t.WireID()], t, &coeffAlphaTau1[i])
-		}
-		// C
-		for _, t := range c.O {
-			accumulateG1(&C[t.WireID()], t, &coeffTau1[i])
-		}
-		i++
+	constraints := r1cs.GetR1Cs()
+	type wireTerm struct {
+		row uint32
+		t   constraint.Term
 	}
+	transpose := func(pick func(*constraint.R1C) constraint.LinearExpression) ([]uint32, []wireTerm) {
+		offsets := make([]uint32, nWires+1)
+		for i := range constraints {
+			for _, t := range pick(&constraints[i]) {
+				offsets[t.WireID()+1]++
+			}
+		}
+		for w := 0; w < nWires; w++ {
+			offsets[w+1] += offsets[w]
+		}
+		terms := make([]wireTerm, offsets[nWires])
+		fill := make([]uint32, nWires)
+		copy(fill, offsets[:nWires])
+		for i := range constraints {
+			for _, t := range pick(&constraints[i]) {
+				w := t.WireID()
+				terms[fill[w]] = wireTerm{uint32(i), t}
+				fill[w]++
+			}
+		}
+		return offsets, terms
+	}
+	offL, termsL := transpose(func(c *constraint.R1C) constraint.LinearExpression { return c.L })
+	offR, termsR := transpose(func(c *constraint.R1C) constraint.LinearExpression { return c.R })
+	offO, termsO := transpose(func(c *constraint.R1C) constraint.LinearExpression { return c.O })
+	utils.Parallelize(nWires, func(start, end int) {
+		for w := start; w < end; w++ {
+			for _, e := range termsL[offL[w]:offL[w+1]] {
+				accumulateG1(&evals.G1.A[w], e.t, &coeffTau1[e.row])
+				accumulateG1(&bA[w], e.t, &coeffBetaTau1[e.row])
+			}
+			for _, e := range termsR[offR[w]:offR[w+1]] {
+				accumulateG1(&evals.G1.B[w], e.t, &coeffTau1[e.row])
+				accumulateG2(&evals.G2.B[w], e.t, &coeffTau2[e.row])
+				accumulateG1(&aB[w], e.t, &coeffAlphaTau1[e.row])
+			}
+			for _, e := range termsO[offO[w]:offO[w+1]] {
+				accumulateG1(&C[w], e.t, &coeffTau1[e.row])
+			}
+		}
+	}, 4*runtime.NumCPU())
 
 	// Prepare default contribution
 	_, _, g1, g2 := curve.Generators()
@@ -196,14 +224,18 @@ func (c *Phase2) Contribute() {
 	c.Parameters.G2.Delta.ScalarMultiplication(&c.Parameters.G2.Delta, &deltaBI)
 
 	// Update Z using δ⁻¹
-	for i := 0; i < len(c.Parameters.G1.Z); i++ {
-		c.Parameters.G1.Z[i].ScalarMultiplication(&c.Parameters.G1.Z[i], &deltaInvBI)
-	}
+	utils.Parallelize(len(c.Parameters.G1.Z), func(start, end int) {
+		for i := start; i < end; i++ {
+			c.Parameters.G1.Z[i].ScalarMultiplication(&c.Parameters.G1.Z[i], &deltaInvBI)
+		}
+	})
 
 	// Update L using δ⁻¹
-	for i := 0; i < len(c.Parameters.G1.L); i++ {
-		c.Parameters.G1.L[i].ScalarMultiplication(&c.Parameters.G1.L[i], &deltaInvBI)
-	}
+	utils.Parallelize(len(c.Parameters.G1.L), func(start, end int) {
+		for i := start; i < end; i++ {
+			c.Parameters.G1.L[i].ScalarMultiplication(&c.Parameters.G1.L[i], &deltaInvBI)
+		}
+	})
 
 	// 4. Hash contribution
 	c.Hash = c.hash()
